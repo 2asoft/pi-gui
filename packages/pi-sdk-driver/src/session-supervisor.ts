@@ -467,8 +467,7 @@ export class SessionSupervisor {
     }
 
     const model = this.resolveModel(selection.provider, selection.modelId);
-    const apiKey = await session.modelRegistry.getApiKey(model);
-    if (!apiKey) {
+    if (!session.modelRegistry.hasConfiguredAuth(model)) {
       throw new Error(`No API key for ${model.provider}/${model.id}`);
     }
 
@@ -477,7 +476,7 @@ export class SessionSupervisor {
       ? session.thinkingLevel
       : (session.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_SESSION_THINKING_LEVEL);
 
-    session.agent.setModel(model);
+    await session.setModel(model);
     session.sessionManager.appendModelChange(model.provider, model.id);
     this.applySessionThinkingLevel(session, previousThinkingLevel);
     await this.emitModelSelection(session, model, previousModel);
@@ -718,6 +717,46 @@ export class SessionSupervisor {
     return record.session;
   }
 
+  private async replaceRecordSession(
+    record: ManagedSessionRecord,
+    options: {
+      readonly cwd: string;
+      readonly sessionManager: SessionManager;
+    },
+  ): Promise<void> {
+    const previousSession = record.session;
+    record.runningRunId = undefined;
+    record.status = "idle";
+    this.resetExtensionUi(record);
+    this.cancelPendingHostUiRequests(record);
+
+    record.unsubscribeAgent?.();
+    record.unsubscribeAgent = undefined;
+
+    if (previousSession) {
+      try {
+        await previousSession.abort();
+      } catch {
+        // Best effort.
+      }
+      previousSession.dispose();
+    }
+
+    const { session } = await this.createAgentSessionImpl({
+      cwd: options.cwd,
+      sessionManager: options.sessionManager,
+      ...(this.modelRegistry ? { modelRegistry: this.modelRegistry } : {}),
+    });
+
+    record.session = session;
+    record.sessionFile = session.sessionFile ?? session.sessionManager.getSessionFile();
+    record.closed = false;
+    record.unsubscribeAgent = session.subscribe((event) => {
+      void this.handleAgentEvent(record, event);
+    });
+    await this.bindSessionRuntime(record);
+  }
+
   private async bindSessionRuntime(record: ManagedSessionRecord): Promise<void> {
     const session = this.requireSession(record);
     await session.bindExtensions({
@@ -743,14 +782,67 @@ export class SessionSupervisor {
     return {
       waitForIdle: () => this.requireSession(record).agent.waitForIdle(),
       newSession: async (options) => {
-        const cancelled = !(await this.requireSession(record).newSession(options));
+        const currentSession = this.requireSession(record);
+        const sessionManager = SessionManager.create(record.workspace.path, currentSession.sessionManager.getSessionDir());
+        if (options?.parentSession) {
+          sessionManager.newSession({ parentSession: options.parentSession });
+        }
+        await this.replaceRecordSession(record, {
+          cwd: record.workspace.path,
+          sessionManager,
+        });
+        if (options?.setup) {
+          const nextSession = this.requireSession(record);
+          await options.setup(nextSession.sessionManager);
+          nextSession.agent.state.messages = nextSession.sessionManager.buildSessionContext().messages;
+        }
         await this.syncRecordAfterSessionMutation(record, { emitUpdate: true });
-        return { cancelled };
+        return { cancelled: false };
       },
       fork: async (entryId) => {
-        const result = await this.requireSession(record).fork(entryId);
+        const currentSession = this.requireSession(record);
+        const selectedEntry = currentSession.sessionManager.getEntry(entryId);
+        if (!selectedEntry || selectedEntry.type !== "message" || selectedEntry.message.role !== "user") {
+          throw new Error("Invalid entry ID for forking");
+        }
+
+        const sessionDir = currentSession.sessionManager.getSessionDir();
+        let sessionManager: SessionManager;
+        if (currentSession.sessionManager.isPersisted()) {
+          const currentSessionFile = currentSession.sessionFile ?? currentSession.sessionManager.getSessionFile();
+          if (!currentSessionFile) {
+            throw new Error("Persisted session is missing a session file");
+          }
+          if (!selectedEntry.parentId) {
+            sessionManager = SessionManager.create(record.workspace.path, sessionDir);
+            sessionManager.newSession({ parentSession: currentSessionFile });
+          } else {
+            const sourceManager = SessionManager.open(currentSessionFile, sessionDir);
+            const forkedSessionPath = sourceManager.createBranchedSession(selectedEntry.parentId);
+            if (!forkedSessionPath) {
+              throw new Error("Failed to create forked session");
+            }
+            sessionManager = SessionManager.open(forkedSessionPath, sessionDir);
+          }
+        } else {
+          sessionManager = currentSession.sessionManager;
+          if (!selectedEntry.parentId) {
+            if (currentSession.sessionFile) {
+              sessionManager.newSession({ parentSession: currentSession.sessionFile });
+            } else {
+              sessionManager.newSession();
+            }
+          } else {
+            sessionManager.createBranchedSession(selectedEntry.parentId);
+          }
+        }
+
+        await this.replaceRecordSession(record, {
+          cwd: sessionManager.getCwd(),
+          sessionManager,
+        });
         await this.syncRecordAfterSessionMutation(record, { emitUpdate: true });
-        return { cancelled: result.cancelled };
+        return { cancelled: false };
       },
       navigateTree: async (targetId, options) => {
         const result = await this.requireSession(record).navigateTree(targetId, options);
@@ -758,9 +850,13 @@ export class SessionSupervisor {
         return { cancelled: result.cancelled };
       },
       switchSession: async (sessionPath) => {
-        const cancelled = !(await this.requireSession(record).switchSession(sessionPath));
+        const sessionManager = SessionManager.open(sessionPath);
+        await this.replaceRecordSession(record, {
+          cwd: sessionManager.getCwd(),
+          sessionManager,
+        });
         await this.syncRecordAfterSessionMutation(record, { emitUpdate: true });
-        return { cancelled };
+        return { cancelled: false };
       },
       reload: async () => {
         this.resetExtensionUi(record);
@@ -880,6 +976,8 @@ export class SessionSupervisor {
         });
       },
       setWorkingMessage: () => {},
+      setWorkingIndicator: () => {},
+      setHiddenThinkingLabel: () => {},
       setWidget: (key, content: unknown, options?: ExtensionWidgetOptions) => {
         if (content === undefined || Array.isArray(content)) {
           const lines = content as readonly string[] | undefined;
@@ -935,6 +1033,7 @@ export class SessionSupervisor {
           }),
           (response) => ("cancelled" in response && response.cancelled ? undefined : "value" in response ? response.value : undefined),
         ),
+      addAutocompleteProvider: () => {},
       setEditorComponent: () => {},
       get theme() {
         return noOpTheme;
@@ -985,14 +1084,14 @@ export class SessionSupervisor {
   private applySessionThinkingLevel(session: AgentSession, thinkingLevel: string): void {
     const availableLevels = session.getAvailableThinkingLevels();
     const effectiveLevel = clampThinkingLevel(thinkingLevel, availableLevels) as Parameters<
-      AgentSession["agent"]["setThinkingLevel"]
+      AgentSession["setThinkingLevel"]
     >[0];
     if (effectiveLevel !== session.agent.state.thinkingLevel) {
-      session.agent.setThinkingLevel(effectiveLevel);
+      session.setThinkingLevel(effectiveLevel);
       session.sessionManager.appendThinkingLevelChange(effectiveLevel);
       return;
     }
-    session.agent.setThinkingLevel(effectiveLevel);
+    session.setThinkingLevel(effectiveLevel);
   }
 
   private async emitModelSelection(

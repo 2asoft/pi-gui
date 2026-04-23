@@ -82,8 +82,7 @@ export async function generateThreadTitle(
     if (!session.model) {
       return null;
     }
-    const apiKey = await session.modelRegistry.getApiKey(session.model);
-    if (!apiKey) {
+    if (!session.modelRegistry.hasConfiguredAuth(session.model)) {
       return null;
     }
 

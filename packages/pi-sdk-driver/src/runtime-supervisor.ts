@@ -416,7 +416,8 @@ export class RuntimeSupervisor implements RuntimeResourceDriver {
         const auth = this.authStorage.get(providerId);
         const oauthProvider = oauthProviders.get(providerId);
         const apiKeySetupSupported = providerSupportsDesktopApiKeySetup(providerId);
-        const hasAuth = this.authStorage.hasAuth(providerId);
+        const hasModelConfigApiKey = providerHasModelConfigApiKey(this.modelRegistry, providerId);
+        const hasAuth = this.authStorage.hasAuth(providerId) || hasModelConfigApiKey;
         return {
           id: providerId,
           name: oauthProvider?.name ?? providerId,
@@ -426,7 +427,7 @@ export class RuntimeSupervisor implements RuntimeResourceDriver {
             auth,
             hasAuth,
             apiKeySetupSupported,
-            providerHasModelConfigApiKey(this.modelRegistry, providerId),
+            hasModelConfigApiKey,
           ),
           oauthSupported: Boolean(oauthProvider),
           apiKeySetupSupported,
@@ -835,10 +836,12 @@ function inferProviderAuthSource(
 }
 
 function providerHasModelConfigApiKey(modelRegistry: ModelRegistry, providerId: string): boolean {
-  const customProviderApiKeys = (
-    modelRegistry as unknown as { customProviderApiKeys?: ReadonlyMap<string, unknown> }
-  ).customProviderApiKeys;
-  return customProviderApiKeys?.has(providerId) ?? false;
+  const providerRequestConfigs = (
+    modelRegistry as unknown as {
+      providerRequestConfigs?: ReadonlyMap<string, { readonly apiKey?: string | undefined }>;
+    }
+  ).providerRequestConfigs;
+  return providerRequestConfigs?.get(providerId)?.apiKey !== undefined;
 }
 
 function toRuntimeSourceInfo(path: string, metadata: PathMetadata): RuntimeSourceInfo {

@@ -20,5 +20,13 @@
     "@playwright/test": "^1.52.0",
     "@types/node": "^24.0.0",
     "typescript": "^5.9.3"
+  },
+  "pnpm": {
+    "overrides": {
+      "@mariozechner/pi-coding-agent": "file:../pi-mono/packages/coding-agent",
+      "@mariozechner/pi-agent-core": "file:../pi-mono/packages/agent",
+      "@mariozechner/pi-ai": "file:../pi-mono/packages/ai",
+      "@mariozechner/pi-tui": "file:../pi-mono/packages/tui"
+    }
   }
 }
